@@ -107,4 +107,4 @@ class BlockPool:
             self.cached_ids.add(block_id)
         else:
             block.clear_meta()
-            self.used_ids.add(block_id)
+            self.free_ids.add(block_id)
