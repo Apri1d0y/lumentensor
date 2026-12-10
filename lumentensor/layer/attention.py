@@ -2,7 +2,7 @@ import torch.nn as nn
 import torch
 
 import torch.nn.functional as F
-from lumentensor.utils.context import get_context
+from ..utils import get_context, ContextForward
 
 
 class Attention(nn.Module):
@@ -54,27 +54,33 @@ class Attention(nn.Module):
 
         ctx.store.write(self.layer_id, ctx.slots_mapping, k.transpose(1, 2), v.transpose(1, 2))
 
-        start = ctx.cached_len
-        n = q.shape[2]
-        total = ctx.seq_len
-        assert total == start + n
+        if ctx.is_prefill:
+            return self._forward_prefill(q, k, v, ctx)
 
-        k_c, v_c = ctx.store.gather(self.layer_id, ctx.block_table, total)
-        k_c = k_c.unsqueeze(0).transpose(1, 2)
-        v_c = v_c.unsqueeze(0).transpose(1, 2)
+        return self._forward_decode(q, ctx)
 
-        if start == 0 and total == n:
-            o = self._sdpa(q, k_c, v_c, is_causal=True)
+    def _forward_prefill(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, ctx: ContextForward) -> torch.Tensor:
+        cached_lens = ctx.cached_lens[0] if ctx.cached_lens else 0
+        if cached_lens == 0:
+            return self._sdpa(q, k, v, is_causal=True).transpose(1, 2).contiguous()
 
-        elif n == 1:
-            o = self._sdpa(q, k_c, v_c, is_causal=False)
+        context_lens = ctx.context_lens[0]
+        k_c, v_c = ctx.store.gather(self.layer_id, ctx.block_table[0], context_lens)
+        k_c, v_c = k_c.unsqueeze(0).transpose(1, 2), v_c.unsqueeze(0).transpose(1, 2)
+        query_lens = ctx.query_lens[0]
+        device, dtype = q.device, q.dtype
+        q_pos = torch.arange(cached_lens, context_lens, device=device, dtype=torch.long)[:, None]
+        kv_pos = torch.arange(context_lens, device=device, dtype=torch.long)[None, :]
+        attn_mask = torch.ones((query_lens, context_lens), device=device, dtype=dtype)
+        attn_mask.masked_fill_(kv_pos > q_pos, torch.finfo(dtype).min)
+        return self._sdpa(q, k_c, v_c, is_causal=False, attn_mask=attn_mask).transpose(1, 2).contiguous()
 
-        else:
-            device, dtype = q.device, q.dtype
-            q_pos = torch.arange(start, total, device=device, dtype=torch.long)[:, None]
-            kv_pos = torch.arange(total, device=device, dtype=torch.long)[None, :]
-            attn_mask = torch.ones((n, total), device=device, dtype=dtype)
-            attn_mask.masked_fill_(q_pos < kv_pos, torch.finfo(dtype).min)
-            o = self._sdpa(q, k_c, v_c, is_causal=False, attn_mask=attn_mask)
+    def _forward_decode(self, q: torch.Tensor, ctx: ContextForward) -> torch.Tensor:
+        outs: list[torch.Tensor] = []
+        for b in range(q.shape[0]):
+            k_c, v_c = ctx.store.gather(self.layer_id, ctx.block_table[b], ctx.context_lens[b])
+            k_c, v_c = k_c.unsqueeze(0).transpose(1, 2), v_c.unsqueeze(0).transpose(1, 2)
+            o = self._sdpa(q[b:b + 1], k_c, v_c, is_causal=False)
+            outs.append(o)
 
-        return o.transpose(1, 2).contiguous()
+        return torch.cat(outs, dim=0).transpose(1, 2).contiguous()

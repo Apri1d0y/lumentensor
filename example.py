@@ -1,19 +1,29 @@
-from lumentensor import LLM
-from lumentensor import Config
-
+from lumentensor import LLM, Config, SamplingParams
 from transformers import AutoTokenizer
 
 config = Config(model_path="/home/apri1d0y/huggingface/Qwen/Qwen3-0.6B")
+tokenizer = AutoTokenizer.from_pretrained(config.model_path)
+
 llm = LLM(config)
 
-prompt = "who are you?"
-tokenizer = AutoTokenizer.from_pretrained(config.model_path, local_files_only=True)
+sampling_params = SamplingParams(temperature=0.6, max_tokens=256)
+prompts = [
+    "introduce yourself",
+    "list all prime numbers within 100",
+    "introduce yourself briefly"
+]
+prompts = [
+    tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    for prompt in prompts
+]
 
-prompt = tokenizer.apply_chat_template(
-    [{"role": "user", "content": prompt}],
-    tokenize=False,
-    add_generation_prompt=True,
-)
+outputs = llm.generate(prompts, sampling_params)
 
-for text in llm.generate(prompt, max_new_tokens=512, temperature=0.9, top_k=20, top_p=0.95):
-    print(text, end="", flush=True)
+for prompt, output in zip(prompts, outputs):
+    print("\n")
+    print(f"Prompt: {prompt!r}")
+    print(f"Completion: {output!r}")

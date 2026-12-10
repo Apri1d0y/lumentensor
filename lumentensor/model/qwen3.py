@@ -1,10 +1,7 @@
 import torch.nn as nn
 import torch
 
-from lumentensor.layer.layernorm import RMSNorm
-from lumentensor.layer.activation import SiluAndMul
-from lumentensor.layer.attention import Attention
-from lumentensor.layer.rope import RopeEmbedding
+from ..layer import RMSNorm, SiluAndMul, Attention, RopeEmbedding
 
 
 class Qwen3Attention(nn.Module):

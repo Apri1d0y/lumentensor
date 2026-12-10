@@ -1,5 +1,9 @@
-from dataclasses import dataclass
-from lumentensor.kv.pagedattention.store import PagedStore
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..kv import PagedStore
 
 import torch
 
@@ -7,11 +11,12 @@ import torch
 @dataclass(slots=True)
 class ContextForward:
     is_prefill: bool
-    cached_len: int
-    seq_len: int
-    block_table: list[int]
+    block_table: list[list[int]]
     slots_mapping: torch.Tensor
     store: PagedStore
+    query_lens: list[int]
+    context_lens: list[int]
+    cached_lens: list[int] = field(default_factory=list)
 
 
 _context_forward: ContextForward | None = None

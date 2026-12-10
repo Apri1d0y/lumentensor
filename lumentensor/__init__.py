@@ -1,7 +1,9 @@
-from lumentensor.llm import LLM
-from lumentensor.config import Config
+from .llm import LLM
+from .config import Config
+from .utils import SamplingParams
 
 __all__ = [
     "LLM",
-    "Config"
+    "Config",
+    "SamplingParams"
 ]

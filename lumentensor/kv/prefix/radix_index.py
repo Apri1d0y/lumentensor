@@ -1,30 +1,19 @@
 from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from lumentensor.engine.sequence import Sequence
-    from lumentensor.kv.pool import BlockPool
+    from ...engine import Sequence
+    from ..pool import BlockPool
 
-from lumentensor.kv.prefix.radix_tree import RadixTree
-from lumentensor.utils.hash_utils import compute_block_hash
+from .radix_tree import RadixTree
+from ...utils import compute_multi_blocks_hash, compute_single_block_hash
 
 
 class RadixPredixIndex:
 
     def __init__(self):
-        self._tree = RadixTree()
-        self._seq_node: dict[int, object] = {}
-
-    def _block_hash(self, sequence: Sequence, n: int) -> list[int]:
-        h = -1
-        out: list[int] = []
-        for i in range(n):
-            token_ids = sequence.block_token_ids(i)
-            h = compute_block_hash(token_ids, h)
-            out.append(h)
-
-        return out
+        self.tree = RadixTree()
+        self.seq_node: dict[int, object] = {}
 
     def publish(self, sequence: Sequence, num_full_blocks: int, pool: BlockPool):
         if num_full_blocks <= 0:
@@ -34,28 +23,28 @@ class RadixPredixIndex:
         for i in range(num_full_blocks):
             bid = sequence.block_table[i]
             token_ids = sequence.block_token_ids(i)
-            h = compute_block_hash(token_ids, h)
+            h = compute_single_block_hash(token_ids, h)
 
             pool.blocks[bid].update(token_ids, h)
 
-        key = self._block_hash(sequence, num_full_blocks)
+        key = compute_multi_blocks_hash(sequence, num_full_blocks)
         value = list(sequence.block_table[:num_full_blocks])
 
-        last = self._tree.insert(key, value)
-        old = self._seq_node.get(sequence.seq_id, None)
+        last = self.tree.insert(key, value)
+        old = self.seq_node.get(sequence.seq_id, None)
         if old is not None:
-            self._tree.dec_ref(old)
+            self.tree.dec_ref(old)
 
-        self._tree.inc_ref(last)
-        self._seq_node[sequence.seq_id] = last
+        self.tree.inc_ref(last)
+        self.seq_node[sequence.seq_id] = last
 
     def match(self, sequence: Sequence, pool: BlockPool) -> list[int]:
         n_full = sequence.num_full_blocks()
         if n_full <= 0:
             return []
 
-        key = self._block_hash(sequence, n_full)
-        cached_ids, _ = self._tree.match_prefix(key)
+        key = compute_multi_blocks_hash(sequence, n_full)
+        cached_ids, _ = self.tree.match_prefix(key)
         hit: list[int] = []
 
         for i, bid in enumerate(cached_ids):
@@ -80,12 +69,12 @@ class RadixPredixIndex:
     def pin_match(self, sequence: Sequence, num_blocks: int):
         if num_blocks <= 0:
             return
-        key = self._block_hash(sequence, num_blocks)
-        _, node = self._tree.match_prefix(key)
-        self._tree.inc_ref(node)
-        self._seq_node[sequence.seq_id] = node
+        key = compute_multi_blocks_hash(sequence, num_blocks)
+        _, node = self.tree.match_prefix(key)
+        self.tree.inc_ref(node)
+        self.seq_node[sequence.seq_id] = node
 
     def release_seq(self, seq_id: int):
-        node = self._seq_node.get(seq_id, None)
+        node = self.seq_node.get(seq_id, None)
         if node is not None:
-            self._tree.dec_ref(node)
+            self.tree.dec_ref(node)

@@ -6,8 +6,8 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 
-from lumentensor.config import Config
-from lumentensor.model.qwen3 import Qwen3CausalLM
+from ..config import Config
+from ..model import Qwen3CausalLM
 
 
 def load_model(config: Config, dtype: torch.dtype, device: torch.device):

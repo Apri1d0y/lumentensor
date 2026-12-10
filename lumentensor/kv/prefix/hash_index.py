@@ -1,6 +1,11 @@
-from lumentensor.engine.sequence import Sequence
-from lumentensor.kv.pool import BlockPool
-from lumentensor.utils.hash_utils import compute_block_hash
+from __future__ import annotations
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ...engine import Sequence
+
+from ..pool import BlockPool
+from ...utils import compute_single_block_hash
 
 
 class HashPrefixIndex:
@@ -15,7 +20,7 @@ class HashPrefixIndex:
         for i in range(num_full_blocks):
             bid = seq.block_table[i]
             token_ids = seq.block_token_ids(i)
-            h = compute_block_hash(token_ids, h)
+            h = compute_single_block_hash(token_ids, h)
             pool.blocks[bid].update(token_ids, h)
 
             old = self._hash_to_block_id.get(h, -1)
@@ -27,7 +32,7 @@ class HashPrefixIndex:
         hit = []
         for i in range(seq.num_full_blocks()):
             token_ids = seq.block_token_ids(i)
-            h = compute_block_hash(token_ids, h)
+            h = compute_single_block_hash(token_ids, h)
             bid = self._hash_to_block_id.get(h, -1)
             if bid < 0:
                 break
