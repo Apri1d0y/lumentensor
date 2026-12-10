@@ -3,6 +3,7 @@ from typing import Literal
 
 from ..kv import BlockPool, HashPrefixIndex, NonePrefixIndex, RadixPredixIndex, PagedStore
 from .sequence import Sequence
+from ..utils import compute_multi_blocks_hash
 
 
 def _make_index(prefix_backend: Literal["none", "radix", "hash"]):
@@ -60,15 +61,6 @@ class BlockManager:
         if len(seq) % self.block_size == 1:
             seq.block_table.append(self.pool.allocate_fresh())
 
-    def new_sequence(self, token_ids: list[int]) -> Sequence:
-        seq = Sequence(self._seq_counter, token_ids, self.block_size)
-        self._seq_counter += 1
-        return seq
-
-    def ensure_block(self, seq: Sequence):
-        if len(seq.block_table) < seq.num_blocks:
-            seq.block_table.append(self.pool.allocate_fresh())
-
     def allocate(self, seq: Sequence):
         seq.block_table.clear()
         seq.num_cached_tokens = 0
@@ -98,7 +90,7 @@ class BlockManager:
         self.last_num_cached_tokens = seq.num_cached_tokens
 
         if self.prefix_backend == "radix" and max_cached > 0:
-            key = self.index.block_hash(seq, max_cached)
+            key = compute_multi_blocks_hash(seq, max_cached)
             _, node = self.index.tree.match_prefix(key)
             self.index.tree.inc_ref(node)
             self.index.seq_node[seq.seq_id] = node
