@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 
-import torch
+from collections import deque, OrderedDict
+from typing import Callable
 
 
 @dataclass
@@ -17,94 +18,116 @@ class _Block:
         self.token_ids.clear()
         self.hash_value = -1
 
+    def reset(self) -> None:
+        self.ref_count = 1
+        self.clear_meta()
+
 
 class BlockPool:
-    def __init__(
-            self,
-            num_layers: int,
-            num_blocks: int,
-            block_size: int,
-            num_kv_heads: int,
-            head_dim: int,
-            dtype: torch.dtype,
-            device: torch.device
-    ):
+    def __init__(self, num_blocks: int, block_size: int) -> None:
+        if num_blocks <= 0:
+            raise ValueError(f"num_blocks must be positive, got {num_blocks}")
+        if block_size <= 0:
+            raise ValueError(f"block_size must be positive, got {block_size}")
+        self.num_blocks = num_blocks
         self.block_size = block_size
-        self.num_kv_heads = num_kv_heads
-        self.head_dim = head_dim
-
-        self.blocks: list[_Block] = [_Block() for _ in range(num_blocks)]
+        self.blocks = [_Block() for _ in range(num_blocks)]
+        self.free_ids: deque[int] = deque(range(num_blocks))
         self.used_ids: set[int] = set()
-        self.cached_ids: set[int] = set()
-        self.free_ids: set[int] = set(range(num_blocks))
 
-        shape = (num_layers, num_blocks, block_size, num_kv_heads, head_dim)
-        self.k_cache = torch.empty(shape, dtype=dtype, device=device)
-        self.v_cache = torch.empty(shape, dtype=dtype, device=device)
+        self.cached_ids: OrderedDict[int, None] = OrderedDict()
+        self.on_evict: Callable[[int], None] | None = None
 
-        self.on_evict = None
+        self.reclaim_fn: Callable[[int], list[int]] | None = None
 
-    @classmethod
-    def allocate(
-            cls,
-            model,
-            *,
-            num_blocks: int,
-            block_size: int,
-            dtype: torch.dtype,
-            device: torch.device
-    ):
-        layers = model.model.layers
-        num_layers = len(layers)
-        num_kv_heads = layers[0].self_attn.num_kv_heads
-        head_dim = layers[0].self_attn.head_dim
+    @property
+    def num_free(self) -> int:
+        return len(self.free_ids)
 
-        return cls(
-            num_layers=num_layers,
-            num_blocks=num_blocks,
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-            dtype=dtype,
-            device=device
-        )
+    @property
+    def num_cached(self) -> int:
+        return len(self.cached_ids)
 
-    def _evict_cached(self, block_id: int):
-        if self.on_evict is not None:
-            self.on_evict(block_id)
+    @property
+    def available_slots(self) -> int:
+        return len(self.free_ids) + len(self.cached_ids)
 
-        self.cached_ids.discard(block_id)
-        self.blocks[block_id].ref_count = 0
-        self.blocks[block_id].clear_meta()
-        self.free_ids.add(block_id)
-
-    def allocate_fresh(self):
+    def allocate_fresh(self) -> int:
         if not self.free_ids:
-            if not self.cached_ids:
-                raise RuntimeError("KV block pool exhausted")
-            block_id = next(iter(self.cached_ids))
-            self._evict_cached(block_id)
+            self._ensure_free_page()
+        bid = self.free_ids.popleft()
+        block = self.blocks[bid]
+        block.reset()
+        self.used_ids.add(bid)
+        return bid
 
-        block_id = self.free_ids.pop()
-        self.blocks[block_id].ref_count = 1
-        self.used_ids.add(block_id)
-
-        return block_id
-
-    def reclaim_cached(self, block_id: int):
-        self.cached_ids.discard(block_id)
-        self.used_ids.add(block_id)
-        self.blocks[block_id].ref_count = 1
-
-    def release_to_cached_or_free(self, block_id: int, *, keep_cached: bool):
-        block = self.blocks[block_id]
-        block.ref_count -= 1
-        if self.blocks[block_id].ref_count > 0:
+    def _ensure_free_page(self) -> None:
+        if self.free_ids:
             return
 
-        self.used_ids.discard(block_id)
+        if self.reclaim_fn is not None and self.cached_ids:
+            for bid in self.reclaim_fn(1):
+                self._take_cached_to_free(bid, notify=False)
+            if self.free_ids:
+                return
+
+        if not self.cached_ids:
+            raise RuntimeError("KV block pool exhausted")
+
+        bid = next(iter(self.cached_ids))
+        self._evict_cached(bid)
+
+    def _take_cached_to_free(self, bid: int, *, notify: bool) -> None:
+        if bid not in self.cached_ids:
+            return
+        if notify and self.on_evict is not None:
+            self.on_evict(bid)
+        self.cached_ids.pop(bid, None)
+        self.blocks[bid].ref_count = 0
+        self.blocks[bid].clear_meta()
+        self.free_ids.append(bid)
+
+    def _evict_cached(self, bid: int) -> None:
+        self._take_cached_to_free(bid, notify=True)
+
+    def reclaim_cached(self, bid: int) -> None:
+        self.cached_ids.pop(bid, None)
+        try:
+            self.free_ids.remove(bid)
+        except ValueError:
+            pass
+        self.used_ids.add(bid)
+        self.blocks[bid].ref_count = 1
+
+    def acquire_hit(self, bid: int) -> None:
+        if bid in self.used_ids:
+            self.blocks[bid].ref_count += 1
+        elif bid in self.cached_ids:
+            self.reclaim_cached(bid)
+        else:
+            self.free_ids.remove(bid)
+            self.blocks[bid].ref_count = 1
+            self.used_ids.add(bid)
+
+    def release_hit(self, bid: int) -> None:
+        block = self.blocks[bid]
+        block.ref_count -= 1
+        if block.ref_count == 0:
+            self.used_ids.discard(bid)
+            block.clear_meta()
+            self.cached_ids.pop(bid, None)
+            self.free_ids.append(bid)
+
+    def release_to_cached_or_free(self, bid: int, *, keep_cached: bool) -> None:
+        block = self.blocks[bid]
+        block.ref_count -= 1
+        if block.ref_count > 0:
+            return
+        self.used_ids.discard(bid)
         if keep_cached and block.hash_value != -1:
-            self.cached_ids.add(block_id)
+            self.cached_ids[bid] = None
+            self.cached_ids.move_to_end(bid)
         else:
             block.clear_meta()
-            self.free_ids.add(block_id)
+            self.cached_ids.pop(bid, None)
+            self.free_ids.append(bid)

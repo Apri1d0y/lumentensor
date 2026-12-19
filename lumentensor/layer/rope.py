@@ -34,20 +34,8 @@ class RopeEmbedding(nn.Module):
             self,
             position: torch.Tensor,
             query: torch.Tensor,
-            key: torch.Tensor
+            key: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        cos_sin = self.cos_sin_cache.index_select(0, position.reshape(-1)).to(query.dtype)
-        cos, sin = cos_sin.chunk(2, dim=-1)
-        cos = cos.unsqueeze(-2)
-        sin = sin.unsqueeze(-2)
-
-        def rotary(v: torch.Tensor):
-            original_shape = v.shape
-            v = v.reshape(position.numel(), -1, self.head_size)
-            x1, x2 = v[..., :self.rotary_dim].chunk(2, dim=-1)
-            y1 = x1 * cos - x2 * sin
-            y2 = x1 * sin + x2 * cos
-            y = torch.cat((y1, y2), dim=-1)
-            return torch.cat((y, v[..., self.rotary_dim:]), dim=-1).reshape(original_shape)
-
-        return rotary(query), rotary(key)
+        return torch.ops.vllm.rotary_embedding(
+            query, key, position, self.cos_sin_cache, self.head_size
+        )

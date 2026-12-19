@@ -21,6 +21,7 @@ class Sequence:
     token_ids: list[int]
     block_size: int
     is_prefill: bool = True
+    need_sample: bool = False
     status: SequenceStatus = SequenceStatus.WAITING
     block_table: list[int] = field(default_factory=list)
     num_cached_tokens: int = 0
@@ -31,6 +32,7 @@ class Sequence:
     temperature: float = 0.0
     top_k: int | None = None
     top_p: float | None = None
+    min_p: float | None = None
     max_tokens: int = 128
     ignore_eos: bool = False
 
@@ -38,6 +40,8 @@ class Sequence:
     def from_prompt(cls, token_ids: list[int], *, block_size, sampling_params: SamplingParams | None = None):
         ids = copy(token_ids)
         sp = sampling_params or SamplingParams()
+        if not ids:
+            raise ValueError("empty prompt")
         return cls(
             seq_id=next(_SEQ_ID),
             token_ids=ids,
@@ -47,12 +51,16 @@ class Sequence:
             temperature=sp.temperature,
             top_k=sp.top_k,
             top_p=sp.top_p,
+            min_p=sp.min_p,
             max_tokens=sp.max_tokens,
             ignore_eos=sp.ignore_eos
         )
 
     def __len__(self) -> int:
         return len(self.token_ids)
+
+    def __getitem__(self, key):
+        return self.token_ids[key]
 
     @property
     def num_completion_tokens(self) -> int:
@@ -65,6 +73,11 @@ class Sequence:
     @property
     def num_blocks(self) -> int:
         return (self.num_tokens + self.block_size - 1) // self.block_size
+
+    def last_block_num_tokens(self) -> int:
+        if self.num_blocks == 0:
+            return 0
+        return self.num_tokens - (self.num_blocks - 1) * self.block_size
 
     @property
     def is_finished(self) -> bool:

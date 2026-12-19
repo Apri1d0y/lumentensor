@@ -1,6 +1,10 @@
 from lumentensor import LLM, Config, SamplingParams
 from transformers import AutoTokenizer
 
+import os
+
+os.environ["PATH"] = "/home/apri1d0y/AIInfra/nano-vllm/.venv/bin:" + os.environ["PATH"]
+
 config = Config(model_path="/home/apri1d0y/huggingface/Qwen/Qwen3-0.6B")
 tokenizer = AutoTokenizer.from_pretrained(config.model_path)
 
@@ -21,7 +25,7 @@ prompts = [
     for prompt in prompts
 ]
 
-outputs = llm.generate(prompts, sampling_params)
+outputs = llm.generate_batch(prompts, sampling_params)
 
 for prompt, output in zip(prompts, outputs):
     print("\n")

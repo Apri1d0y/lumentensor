@@ -1,65 +1,95 @@
 import torch
+from torch import nn
 
 
-class Sampler:
-    def __call__(
+def _gumbel_sample(
+        logits: torch.Tensor, temperatures: torch.Tensor, generator=None
+) -> torch.Tensor:
+    scaled = logits.float() / temperatures.unsqueeze(1)
+    probs = torch.softmax(scaled, dim=-1)
+    gumbel = torch.empty_like(probs).exponential_(generator=generator).clamp_min_(1e-10)
+    return probs.div_(gumbel).argmax(dim=-1)
+
+
+class Sampler(nn.Module):
+    def forward(
             self,
             logits: torch.Tensor,
-            temperature: float | None = None,
-            top_k: int | None = None,
-            top_p: int | None = None
+            temperatures: torch.Tensor,
+            top_ps: torch.Tensor | None = None,
+            top_ks: torch.Tensor | None = None,
+            min_ps: torch.Tensor | None = None,
+            generator: torch.Generator | None = None,
+            *,
+            all_greedy: bool = False,
+            any_greedy: bool = False,
+            use_top_k: bool = False,
+            use_top_p: bool = False,
+            use_min_p: bool = False,
+            max_top_k: int = 0,
     ) -> torch.Tensor:
-        if temperature is None and top_k is None and top_p is None:
-            return torch.argmax(logits, dim=-1)
+        if all_greedy:
+            return logits.argmax(dim=-1)
 
-        if temperature is not None and torch.all(temperature == 0):
-            return torch.argmax(logits, dim=-1)
+        greedy_mask = temperatures <= 1e-5 if any_greedy else None
+        safe_temp = (
+            torch.where(greedy_mask, torch.ones_like(temperatures), temperatures)
+            if any_greedy
+            else temperatures
+        )
 
-        logits = logits.float()
-        if temperature is not None:
-            temperature = torch.where(temperature <= 0, 1.0, temperature)
-            logits = logits / temperature.unsqueeze(1)
+        if not use_top_k and not use_top_p and not use_min_p:
+            if any_greedy:
+                sample = _gumbel_sample(logits, safe_temp, generator)
+                return torch.where(greedy_mask, logits.argmax(dim=-1), sample)
+            return _gumbel_sample(logits, safe_temp, generator)
 
-        logits = _apply_top_k_top_p(logits, top_k, top_p)
-        probs = torch.softmax(logits, dim=-1)
+        scaled = logits.float() / safe_temp.unsqueeze(1)
 
-        return torch.multinomial(probs, num_samples=1).squeeze(-1)
+        if use_top_k:
+            vals, idx = torch.topk(scaled, max_top_k, dim=-1)
+            col = torch.arange(max_top_k, device=logits.device)
+            vals = vals.masked_fill(col.unsqueeze(0) >= top_ks.unsqueeze(1), float("-inf"))
+            sample = self._sample_ordered(
+                vals, idx, top_ps if use_top_p else None, min_ps if use_min_p else None, generator
+            )
+        elif use_top_p:
+            vals, idx = torch.sort(scaled, descending=True, dim=-1)
+            sample = self._sample_ordered(
+                vals, idx, top_ps, min_ps if use_min_p else None, generator
+            )
+        else:
+            probs = torch.softmax(scaled, dim=-1)
+            max_p = probs.max(dim=-1, keepdim=True).values
+            probs = probs.masked_fill(probs < min_ps.unsqueeze(1) * max_p, 0.0)
+            sample = torch.multinomial(probs, 1, generator=generator).squeeze(1)
 
+        if any_greedy:
+            sample = torch.where(greedy_mask, logits.argmax(dim=-1), sample)
+        return sample
 
-def _apply_top_k_top_p(
-        logits: torch.Tensor,
-        top_k: int | None = None,
-        top_p: int | None = None
-):
-    if top_k is None and top_p is None:
-        return logits
+    @staticmethod
+    def _sample_ordered(
+            vals: torch.Tensor,
+            idx: torch.Tensor,
+            top_ps: torch.Tensor | None,
+            min_ps: torch.Tensor | None,
+            generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        probs = torch.softmax(vals, dim=-1)
 
-    vocab_size = logits.size(-1)
-    sorted_logits, sorted_idx = logits.sort(dim=-1, descending=True)
+        if top_ps is not None or min_ps is not None:
+            remove = torch.zeros_like(probs, dtype=torch.bool)
 
-    if top_k is not None:
-        sorted_logits = _apply_top_k(sorted_logits, top_k, vocab_size)
-    if top_p is not None:
-        sorted_logits = _apply_top_p(sorted_logits, top_p)
+            if top_ps is not None:
+                cum = probs.cumsum(dim=-1)
+                remove |= (cum - probs) > top_ps.unsqueeze(1)
 
-    return torch.empty_like(sorted_logits).scatter_(1, sorted_idx, sorted_logits)
+            if min_ps is not None:
+                remove |= probs < min_ps.unsqueeze(1) * probs[:, :1]
 
+            remove[:, 0] = False
+            probs = probs.masked_fill(remove, 0.0)
 
-def _apply_top_k(sorted_logits: torch.Tensor, top_k: int, vocab_size: int) -> torch.Tensor:
-    k = torch.where(top_k <= 0, vocab_size, top_k)
-    k = torch.clamp(k, max=vocab_size).to(dtype=torch.long)
-
-    cutoff = sorted_logits.gather(1, (k - 1).unsqueeze(1))
-    min_val = torch.finfo(sorted_logits.dtype).min
-    return sorted_logits.masked_fill(sorted_logits < cutoff, min_val)
-
-
-def _apply_top_p(sorted_logits: torch.Tensor, top_p: float) -> torch.Tensor:
-    p = torch.where(top_p <= 0, 1.0, top_p)
-
-    probs = sorted_logits.softmax(dim=-1)
-    mask = probs.cumsum(dim=-1) > p.unsqueeze(1)
-
-    mask[:, 0] = False
-    min_val = torch.finfo(sorted_logits.dtype).min
-    return sorted_logits.masked_fill(mask, min_val)
+        pos = torch.multinomial(probs, 1, generator=generator)
+        return idx.gather(1, pos).squeeze(1)

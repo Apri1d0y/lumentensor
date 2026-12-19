@@ -12,19 +12,24 @@ class HashPrefixIndex:
     def __init__(self):
         self._hash_to_block_id: dict[int, int] = {}
 
-    def publish(self, seq: Sequence, num_full_blocks: int, pool: BlockPool):
-        if num_full_blocks <= 0:
+    def publish(self, seq: Sequence, num_full_blocks: int, pool: BlockPool, *, start: int = 0):
+        if num_full_blocks <= start:
             return
 
         h = -1
-        for i in range(num_full_blocks):
+        if start > 0:
+            h = pool.blocks[seq.block_table[start - 1]].hash_value
+            if h == -1:
+                start = 0
+
+        for i in range(start, num_full_blocks):
             bid = seq.block_table[i]
             token_ids = seq.block_token_ids(i)
             h = compute_single_block_hash(token_ids, h)
             pool.blocks[bid].update(token_ids, h)
 
             old = self._hash_to_block_id.get(h, -1)
-            if old < 0 or pool.blocks[bid].token_ids == token_ids:
+            if old < 0 or old == bid or pool.blocks[bid].token_ids == token_ids:
                 self._hash_to_block_id[h] = bid
 
     def match(self, seq: Sequence, pool: BlockPool) -> list[int]:
@@ -49,3 +54,6 @@ class HashPrefixIndex:
         block = pool.blocks[block_id]
         if block.hash_value != -1 and self._hash_to_block_id[block.hash_value] == block_id:
             del self._hash_to_block_id[block.hash_value]
+
+    def release_seq(self, seq_id: int) -> None:
+        return

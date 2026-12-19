@@ -10,5 +10,4 @@ class SiluAndMul(nn.Module):
         super().__init__()
 
     def forward(self, gate_up: torch.Tensor) -> torch.Tensor:
-        gate, up = gate_up.chunk(2, dim=-1)
-        return F.silu(gate) * up
+        return torch.ops.vllm.silu_and_mul(gate_up)

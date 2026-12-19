@@ -1,125 +1,177 @@
 import torch
-from typing import Literal
+import weakref
 
-from ..kv import BlockPool, HashPrefixIndex, NonePrefixIndex, RadixPredixIndex, PagedStore
+from transformers import PretrainedConfig
+
+from ..kv import BlockPool, RadixPrefixIndex, make_prefix_index, PrefixBackend
 from .sequence import Sequence
-from ..utils import compute_multi_blocks_hash
-
-
-def _make_index(prefix_backend: Literal["none", "radix", "hash"]):
-    if prefix_backend == "hash":
-        return HashPrefixIndex()
-    elif prefix_backend == "radix":
-        return RadixPredixIndex()
-    else:
-        return NonePrefixIndex()
 
 
 class BlockManager:
     def __init__(
             self,
-            model,
+            hf_config: PretrainedConfig,
             *,
-            prefix_backend: Literal["none", "radix", "hash"],
             num_blocks: int,
             block_size: int,
+            device: torch.device,
             dtype: torch.dtype,
-            device: torch.device
+            prefix_backend: PrefixBackend = "hash",
     ):
-        self.block_size = block_size
-        self.prefix_backend = prefix_backend
-        self.pool = BlockPool.allocate(model, num_blocks=num_blocks, block_size=block_size, device=device, dtype=dtype)
-        self.index = _make_index(prefix_backend)
-        self.pool.on_evict = lambda bid: self.index.invalidate(bid, self.pool)
-        self.store = PagedStore(self.pool)
+        if num_blocks <= 0:
+            raise ValueError(f"num_blocks must be > 0, got {num_blocks}")
 
-        self._seq_counter = 0
+        self.block_size = block_size
+        self.device = device
+        self.dtype = dtype
+        self.hf_config = hf_config
+        self.prefix_backend: PrefixBackend = prefix_backend
+        self.num_blocks_total = num_blocks
+        self.blocks = BlockPool(num_blocks, block_size)
+        self.index = make_prefix_index(prefix_backend)
+
+        owner = weakref.ref(self)
+
+        def invalidate(bid):
+            manager = owner()
+            if manager is not None:
+                manager.index.invalidate(bid, manager.blocks)
+
+        def reclaim(n):
+            manager = owner()
+            return [] if manager is None else manager.index.reclaim_pages(n, manager.blocks)
+
+        self.blocks.on_evict = invalidate
+        if isinstance(self.index, RadixPrefixIndex):
+            self.blocks.reclaim_fn = reclaim
+        self.kv_cache = self._alloc_pool(hf_config, num_blocks, block_size, device, dtype)
         self.last_num_cached_tokens = 0
 
-    def _fit_prefix(self, seq: Sequence) -> int:
-        need = seq.num_blocks
-        if need == 0:
-            return 0
+    @staticmethod
+    def _alloc_pool(
+            hf: PretrainedConfig,
+            num_blocks: int,
+            block_size: int,
+            device: torch.device,
+            dtype: torch.dtype,
+    ) -> torch.Tensor:
+        nkv = hf.num_key_value_heads
+        hd = getattr(hf, "head_dim", hf.hidden_size // hf.num_attention_heads)
+        layers = hf.num_hidden_layers
+        block_bytes = 2 * layers * block_size * nkv * hd * dtype.itemsize
+        kv = torch.empty(2, layers, num_blocks, block_size, nkv, hd, dtype=dtype, device=device)
+        print(
+            f"KV pool: {num_blocks} blocks × {block_size} tok "
+            f"({num_blocks * block_bytes / (1024 ** 3):.2f} GiB)"
+        )
+        return kv
 
-        hit = self.index.match(seq, self.pool)
-        max_cached = min(len(hit), need)
-        reclaimable = sum(1 for b in hit[max_cached:] if b in self.pool.cached_ids)
-        other_cached = len(self.pool.cached_ids) - reclaimable
-        new_need = need - max_cached
-        if len(self.pool.free_ids) + other_cached >= new_need:
-            return max_cached
-        return -1
+    @staticmethod
+    def block_bytes(hf, block_size, dtype):
+        head_dim = getattr(hf, "head_dim", hf.hidden_size // hf.num_attention_heads)
+        return (
+                2
+                * hf.num_hidden_layers
+                * block_size
+                * hf.num_key_value_heads
+                * head_dim
+                * dtype.itemsize
+        )
 
-    def can_allocate(self, seq: Sequence) -> bool:
-        return self._fit_prefix(seq) >= 0
+    @classmethod
+    def auto_num_blocks(
+            cls,
+            hf: PretrainedConfig,
+            *,
+            block_size: int,
+            dtype: torch.dtype,
+            device: torch.device,
+            gpu_memory_utilization: float,
+            reserve_bytes: int = 0,
+    ) -> int:
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize(device)
+        block_bytes = cls.block_bytes(hf, block_size, dtype)
 
-    def can_append(self, seq: Sequence) -> bool:
-        flag = len(seq) % self.block_size == 1
-        return not flag or len(self.pool.free_ids) >= 1
+        free, total = torch.cuda.mem_get_info(device)
+        available = int(total * gpu_memory_utilization) - (total - free)
 
-    def may_append(self, seq: Sequence):
-        if len(seq) % self.block_size == 1:
-            seq.block_table.append(self.pool.allocate_fresh())
+        available -= reserve_bytes
+        return max(4, available // block_bytes)
 
-    def allocate(self, seq: Sequence):
-        seq.block_table.clear()
-        seq.num_cached_tokens = 0
-        if seq.num_blocks == 0:
-            self.last_num_cached_tokens = 0
+    @property
+    def num_free(self) -> int:
+        return self.blocks.num_free
+
+    def _allocation(self, seq: Sequence, token_budget: int | None):
+        hit = self.index.match(seq, self.blocks)
+        cached = min(len(hit) * self.block_size, len(seq) - 1)
+        end = len(seq) if token_budget is None else min(len(seq), cached + token_budget)
+        pages = (end + self.block_size - 1) // self.block_size
+        hit = hit[:pages]
+        pinned = sum(bid in self.blocks.cached_ids for bid in hit)
+        fits = pages - len(hit) <= self.blocks.available_slots - pinned
+        return hit, cached, end, fits
+
+    def allocate(self, seq: Sequence, token_budget: int | None = None) -> bool:
+        hit, cached, end, fits = self._allocation(seq, token_budget)
+        if not fits:
+            return False
+        for bid in hit:
+            self.blocks.acquire_hit(bid)
+        seq.block_table[:] = hit
+        seq.num_cached_tokens = cached
+        self.reserve([seq], [end])
+        self.last_num_cached_tokens = len(hit) * self.block_size
+        if isinstance(self.index, RadixPrefixIndex) and hit:
+            self.index.pin_match(seq, len(hit))
+        return True
+
+    def reserve(self, seqs: list[Sequence], ends: list[int]) -> bool:
+        required = [
+            max(0, (end + self.block_size - 1) // self.block_size - len(seq.block_table))
+            for seq, end in zip(seqs, ends)
+        ]
+        if sum(required) > self.blocks.available_slots:
+            return False
+        for seq, count in zip(seqs, required):
+            seq.block_table.extend(self.blocks.allocate_fresh() for _ in range(count))
+        return True
+
+    def sync_prefix(self, seq: Sequence) -> None:
+        if self.prefix_backend == "none" or seq.num_scheduled_tokens <= 0:
             return
+        prev = seq.num_cached_tokens - seq.num_scheduled_tokens
+        start = prev // self.block_size
+        end = min(seq.num_full_blocks(), seq.num_cached_tokens // self.block_size)
+        if start >= end:
+            return
+        self.index.publish(seq, end, self.blocks, start=start)
 
-        max_cached = self._fit_prefix(seq)
-        if max_cached < 0:
-            raise RuntimeError("not enough kv blocks for the request")
+    def deallocate(self, seq: Sequence, *, publish: bool = True) -> None:
+        n_full = (
+            min(
+                seq.num_full_blocks(),
+                seq.num_cached_tokens // self.block_size,
+                len(seq.block_table),
+            )
+            if publish
+            else 0
+        )
+        if publish and n_full > 0 and self.prefix_backend != "none":
+            self.index.publish(seq, n_full, self.blocks)
 
-        hit = self.index.match(seq, self.pool)
-        for bid in hit[:max_cached]:
-            if bid in self.pool.used_ids:
-                self.pool.blocks[bid].ref_count += 1
-            elif bid in self.pool.cached_ids:
-                self.pool.reclaim_cached(bid)
-            else:
-                raise RuntimeError(f"prefix hit on non-resident block {bid}")
-
-            seq.block_table.append(bid)
-
-        for _ in range(max_cached, seq.num_blocks):
-            seq.block_table.append(self.pool.allocate_fresh())
-
-        seq.num_cached_tokens = max_cached * self.block_size
-        self.last_num_cached_tokens = seq.num_cached_tokens
-
-        if self.prefix_backend == "radix" and max_cached > 0:
-            key = compute_multi_blocks_hash(seq, max_cached)
-            _, node = self.index.tree.match_prefix(key)
-            self.index.tree.inc_ref(node)
-            self.index.seq_node[seq.seq_id] = node
-
-    def sync_prefix(self, seq: Sequence):
-        n_full = min(seq.num_full_blocks(), seq.num_cached_tokens // self.block_size, len(seq.block_table))
-        if n_full >= 0 and self.prefix_backend != "none":
-            self.index.publish(seq, n_full, self.pool)
-
-    def deallocate(self, seq: Sequence, *, publish: bool):
-        n_full = min(seq.num_full_blocks(), seq.num_cached_tokens // self.block_size, len(seq.block_table))
-
-        if n_full > 0 and publish:
-            self.index.publish(seq, n_full, self.pool)
-
-        if self.prefix_backend == "radix":
-            self.index.release_seq(seq.seq_id)
+        self.index.release_seq(seq.seq_id)
 
         published = set(seq.block_table[:n_full]) if n_full > 0 else set()
-
         for bid in list(seq.block_table):
             keep = bid in published and self.prefix_backend != "none"
 
             if not keep and self.prefix_backend == "hash":
-                self.index.invalidate(bid, self.pool)
-            self.pool.release_to_cached_or_free(bid, keep_cached=keep)
+                self.index.invalidate(bid, self.blocks)
+            self.blocks.release_to_cached_or_free(bid, keep_cached=keep)
+            if not keep and self.prefix_backend == "radix":
+                self.index.invalidate(bid, self.blocks)
 
         seq.block_table.clear()
         seq.num_cached_tokens = 0
-
-    def finish(self, seq: Sequence):
-        return self.deallocate(seq, publish=True)

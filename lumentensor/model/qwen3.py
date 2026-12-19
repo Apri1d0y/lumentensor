@@ -2,6 +2,9 @@ import torch.nn as nn
 import torch
 
 from ..layer import RMSNorm, SiluAndMul, Attention, RopeEmbedding
+from ..ops import qk_norm_rope
+from ..layer.attention import AttnInputs
+from ..utils.loader import default_weight_loader
 
 
 class Qwen3Attention(nn.Module):
@@ -23,37 +26,39 @@ class Qwen3Attention(nn.Module):
         self.q_size, self.kv_size = self.head_dim * self.num_heads, self.head_dim * self.num_kv_heads
 
         self.o_proj = nn.Linear(self.head_dim * self.num_heads, config.hidden_size, bias=self.attention_bias)
-        self.q_norm, self.k_norm = RMSNorm(self.head_dim), RMSNorm(self.head_dim)
+        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
         self.attn = Attention(layer_id, self.head_dim, self.num_heads, self.num_kv_heads)
-        self.rope = RopeEmbedding.from_config(config)
 
-    def forward(self, position: torch.Tensor, hidden_state: torch.Tensor) -> torch.Tensor:
-        q, k, v = self.qkv_proj(hidden_state).split((self.q_size, self.kv_size, self.kv_size), dim=-1)
-
+    def forward(self, position: torch.Tensor, hidden_state: torch.Tensor, rotary_emb, attn) -> torch.Tensor:
+        q, k, v = self.qkv_proj(hidden_state).split([self.q_size, self.kv_size, self.kv_size], -1)
         q = q.unflatten(-1, (self.num_heads, self.head_dim))
         k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
         v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
-
-        q, k = self.q_norm(q), self.k_norm(k)
-        q, k = self.rope(position, q, k)
-
-        out = self.attn(q, k, v)
-        return self.o_proj(out.flatten(2))
+        q, k = qk_norm_rope(
+            q,
+            k,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            position,
+            rotary_emb.cos_sin_cache,
+            self.q_norm.eps,
+        )
+        return self.o_proj(self.attn(q, k, v, attn))
 
 
 class Qwen3MLP(nn.Module):
-    def __init__(self, config):
+    def __init__(self, hidden_size: int, intermediate_size: int):
         super().__init__()
 
         self.gate_up_proj = nn.Linear(
-            config.hidden_size,
-            2 * config.intermediate_size,
+            hidden_size,
+            2 * intermediate_size,
             bias=False
         )
-        self.gate_up_size = config.intermediate_size
 
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
         self.act_fn = SiluAndMul()
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
@@ -64,9 +69,9 @@ class Qwen3MLP(nn.Module):
 class Qwen3DecoderLayer(nn.Module):
     def __init__(self, layer_id: int, config):
         super().__init__()
-        self.input_layernorm = RMSNorm(config.hidden_size)
-        self.mlp = Qwen3MLP(config)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size)
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.mlp = Qwen3MLP(config.hidden_size, config.intermediate_size)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.self_attn = Qwen3Attention(layer_id, config)
 
     def forward(
@@ -74,34 +79,28 @@ class Qwen3DecoderLayer(nn.Module):
             position: torch.Tensor,
             hidden_state: torch.Tensor,
             residual: torch.Tensor | None,
+            attn: AttnInputs,
+            rotary_emb
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
-            hidden_state, residual = self.input_layernorm(hidden_state), hidden_state
-        else:
-            hidden_state, residual = self.input_layernorm(hidden_state, residual)
-
-        hidden_state = self.self_attn(position, hidden_state)
-        hidden_state, residual = self.post_attention_layernorm(hidden_state, residual)
-
-        return self.mlp(hidden_state), residual
+        hidden_states, residual = self.input_layernorm(hidden_state, residual)
+        hidden_states = self.self_attn(position, hidden_states, rotary_emb, attn)
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        return self.mlp(hidden_states), residual
 
 
 class Qwen3Model(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.rotary_emb = RopeEmbedding.from_config(config)
         self.layers = nn.ModuleList([Qwen3DecoderLayer(i, config) for i in range(config.num_hidden_layers)])
-        self.norm = RMSNorm(config.hidden_size)
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def forward(self, position: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
-        hidden_state = self.embed_tokens(input_ids)
-
-        residual = None
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, attn: AttnInputs) -> torch.Tensor:
+        hidden_state, residual = self.embed_tokens(input_ids), None
         for layer in self.layers:
-            hidden_state, residual = layer(position, hidden_state, residual)
-
-        hidden_state, _ = self.norm(hidden_state, residual)
-        return hidden_state
+            hidden_state, residual = layer(positions, hidden_state, residual, attn, self.rotary_emb)
+        return self.norm(hidden_state, residual)[0]
 
 
 class Qwen3CausalLM(nn.Module):
@@ -114,8 +113,49 @@ class Qwen3CausalLM(nn.Module):
         if tied:
             self.lm_head.weight = self.model.embed_tokens.weight
 
-    def forward(self, position: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.model(position, input_ids)
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, attn: AttnInputs) -> torch.Tensor:
+        return self.model(input_ids, positions, attn)
 
-    def compute_logits(self, hidden_state) -> torch.Tensor:
+    def compute_logits(self, hidden_state, out=None) -> torch.Tensor:
+        if out is not None:
+            return torch.mm(hidden_state, self.lm_head.weight.t(), out=out)
         return self.lm_head(hidden_state)
+
+    def load_weights(self, weights):
+        params = dict(self.named_parameters())
+        loaded = set()
+        skipped = []
+
+        attn = self.model.layers[0].self_attn
+        q, kv = attn.q_size, attn.kv_size
+        intermediate = self.model.layers[0].mlp.down_proj.in_features
+        slices = {
+            "q_proj": ("qkv_proj", 0, q),
+            "k_proj": ("qkv_proj", q, kv),
+            "v_proj": ("qkv_proj", q + kv, kv),
+            "gate_proj": ("gate_up_proj", 0, intermediate),
+            "up_proj": ("gate_up_proj", intermediate, intermediate),
+        }
+        for name, weight in weights:
+            projection = name.split(".")[-2]
+            if projection in slices:
+                target, offset, size = slices[projection]
+                target_name = name.replace(projection, target)
+                params[target_name].data[offset: offset + size].copy_(weight)
+                loaded.add(target_name)
+            elif name in params:
+                default_weight_loader(params[name], weight)
+                loaded.add(name)
+            else:
+                skipped.append(name)
+
+        unloaded = set(params) - loaded
+        if "lm_head.weight" in unloaded and "model.embed_tokens.weight" in loaded:
+            default_weight_loader(params["lm_head.weight"], params["model.embed_tokens.weight"])
+            loaded.add("lm_head.weight")
+            unloaded.discard("lm_head.weight")
+
+        if unloaded:
+            print(f"[WARN] {len(unloaded)} params NOT loaded: {sorted(unloaded)[:10]}...")
+        if skipped:
+            print(f"[INFO] {len(skipped)} HF weights skipped (not in model): {skipped[:5]}...")

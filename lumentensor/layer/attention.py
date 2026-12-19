@@ -1,8 +1,118 @@
 import torch.nn as nn
 import torch
 
-import torch.nn.functional as F
-from ..utils import get_context, ContextForward
+from typing import NamedTuple, Optional
+from dataclasses import dataclass
+from contextlib import contextmanager
+from ..ops import store_kvcache
+
+from flash_attn import flash_attn_with_kvcache, flash_attn_varlen_func
+
+
+class AttnInputs(NamedTuple):
+    slot_mapping: torch.Tensor
+    is_prefill: bool
+    cu_seqlens_q: Optional[torch.Tensor] = None
+    cu_seqlens_k: Optional[torch.Tensor] = None
+    max_seqlen_q: int = 0
+    max_seqlen_k: int = 0
+    block_tables: Optional[torch.Tensor] = None
+    cache_seqlens: Optional[torch.Tensor] = None
+
+
+@dataclass
+class AttnMetadata:
+    kv_cache: torch.Tensor
+
+
+_ATTN_META: Optional[AttnMetadata] = None
+
+
+@contextmanager
+def attention_context(meta: AttnMetadata):
+    global _ATTN_META
+    prev = _ATTN_META
+    _ATTN_META = meta
+    try:
+        yield
+    finally:
+        _ATTN_META = prev
+
+
+@torch.library.custom_op("vllm::attention", mutates_args=())
+def attention(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        is_prefill: bool,
+        cu_seqlens_q: Optional[torch.Tensor],
+        cu_seqlens_k: Optional[torch.Tensor],
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        block_tables: Optional[torch.Tensor],
+        cache_seqlens: Optional[torch.Tensor],
+        layer_id: int,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+) -> torch.Tensor:
+    meta = _ATTN_META
+    assert meta is not None, "attention_context() not active"
+    pool = meta.kv_cache
+    k_cache = pool[0, layer_id]
+    v_cache = pool[1, layer_id]
+    store_kvcache(
+        k,
+        v,
+        k_cache.reshape(-1, num_kv_heads, head_dim),
+        v_cache.reshape(-1, num_kv_heads, head_dim),
+        slot_mapping,
+    )
+    q = q.contiguous().view(-1, num_qo_heads, head_dim)
+    if is_prefill:
+        o = flash_attn_varlen_func(
+            q,
+            k_cache,
+            v_cache,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            causal=True,
+            block_table=block_tables,
+        )
+    else:
+        o = flash_attn_with_kvcache(
+            q.unsqueeze(1),
+            k_cache,
+            v_cache,
+            cache_seqlens=cache_seqlens,
+            block_table=block_tables,
+            causal=True,
+        )
+    return o.view(-1, num_qo_heads * head_dim)
+
+
+@attention.register_fake
+def _attention_fake(
+        q,
+        k,
+        v,
+        slot_mapping,
+        is_prefill,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        block_tables,
+        cache_seqlens,
+        layer_id,
+        num_qo_heads,
+        num_kv_heads,
+        head_dim,
+):
+    return torch.empty((q.shape[0], num_qo_heads * head_dim), dtype=q.dtype, device=q.device)
 
 
 class Attention(nn.Module):
@@ -21,66 +131,21 @@ class Attention(nn.Module):
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
 
-        self.scaling = self.head_dim ** -0.5
-
-    def _sdpa(
-            self,
-            q: torch.Tensor,
-            k: torch.Tensor,
-            v: torch.Tensor,
-            *,
-            is_causal: bool,
-            attn_mask: torch.Tensor | None = None
-    ):
-        kwargs: dict = {"scale": self.scaling}
-        if attn_mask is not None:
-            kwargs["attn_mask"] = attn_mask
-        else:
-            kwargs["is_causal"] = is_causal
-        if q.shape[1] != k.shape[1]:
-            kwargs["enable_gqa"] = True
-
-        return F.scaled_dot_product_attention(q, k, v, **kwargs)
-
-    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        # [B,S,H,D]
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
-
-        ctx = get_context()
-        if ctx is None:
-            return self._sdpa(q, k, v, is_causal=True).transpose(1, 2).contiguous()
-
-        ctx.store.write(self.layer_id, ctx.slots_mapping, k.transpose(1, 2), v.transpose(1, 2))
-
-        if ctx.is_prefill:
-            return self._forward_prefill(q, k, v, ctx)
-
-        return self._forward_decode(q, ctx)
-
-    def _forward_prefill(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, ctx: ContextForward) -> torch.Tensor:
-        cached_lens = ctx.cached_lens[0] if ctx.cached_lens else 0
-        if cached_lens == 0:
-            return self._sdpa(q, k, v, is_causal=True).transpose(1, 2).contiguous()
-
-        context_lens = ctx.context_lens[0]
-        k_c, v_c = ctx.store.gather(self.layer_id, ctx.block_table[0], context_lens)
-        k_c, v_c = k_c.unsqueeze(0).transpose(1, 2), v_c.unsqueeze(0).transpose(1, 2)
-        query_lens = ctx.query_lens[0]
-        device, dtype = q.device, q.dtype
-        q_pos = torch.arange(cached_lens, context_lens, device=device, dtype=torch.long)[:, None]
-        kv_pos = torch.arange(context_lens, device=device, dtype=torch.long)[None, :]
-        attn_mask = torch.ones((query_lens, context_lens), device=device, dtype=dtype)
-        attn_mask.masked_fill_(kv_pos > q_pos, torch.finfo(dtype).min)
-        return self._sdpa(q, k_c, v_c, is_causal=False, attn_mask=attn_mask).transpose(1, 2).contiguous()
-
-    def _forward_decode(self, q: torch.Tensor, ctx: ContextForward) -> torch.Tensor:
-        outs: list[torch.Tensor] = []
-        for b in range(q.shape[0]):
-            k_c, v_c = ctx.store.gather(self.layer_id, ctx.block_table[b], ctx.context_lens[b])
-            k_c, v_c = k_c.unsqueeze(0).transpose(1, 2), v_c.unsqueeze(0).transpose(1, 2)
-            o = self._sdpa(q[b:b + 1], k_c, v_c, is_causal=False)
-            outs.append(o)
-
-        return torch.cat(outs, dim=0).transpose(1, 2).contiguous()
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attn: AttnInputs) -> torch.Tensor:
+        return torch.ops.vllm.attention(
+            q,
+            k,
+            v,
+            attn.slot_mapping,
+            attn.is_prefill,
+            attn.cu_seqlens_q,
+            attn.cu_seqlens_k,
+            attn.max_seqlen_q,
+            attn.max_seqlen_k,
+            attn.block_tables,
+            attn.cache_seqlens,
+            self.layer_id,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        )

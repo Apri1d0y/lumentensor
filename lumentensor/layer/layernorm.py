@@ -1,6 +1,7 @@
 import torch.nn as nn
-
 import torch
+from ..ops import fused_add_rmsnorm as _fused_add_rmsnorm
+from ..ops import rmsnorm as _rmsnorm
 
 
 class RMSNorm(nn.Module):
@@ -15,16 +16,7 @@ class RMSNorm(nn.Module):
             hidden_state: torch.Tensor,
             residual: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-        original_type = hidden_state.dtype
-        hidden_state32 = hidden_state.float()
-
-        if residual is not None:
-            hidden_state32 = residual.float() + hidden_state32
-            residual = hidden_state32.to(original_type)
-
-        rms = torch.rsqrt(hidden_state32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        norm = hidden_state32 * rms
-        out32 = self.weight * norm
-        out = out32.to(original_type)
-
-        return (out, residual) if residual is not None else out
+        if residual is None:
+            return _rmsnorm(hidden_state, self.weight, self.eps), hidden_state
+        _fused_add_rmsnorm(hidden_state, residual, self.weight, self.eps)
+        return hidden_state, residual
