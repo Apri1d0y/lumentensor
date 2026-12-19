@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="518" viewBox="0 0 960 518" role="img" aria-label="LumenTensor 与官方 vLLM 的端到端输出吞吐量">
+<title>端到端输出吞吐量 · tok/s · 越高越好</title>
+<rect width="100%" height="100%" fill="#fff"/>
+<g font-family="Inter, Segoe UI, Microsoft YaHei, Noto Sans CJK SC, sans-serif" style="font-variant-numeric:tabular-nums" fill="#18263A">
+<text x="32" y="41" text-anchor="start" fill="#18263A" font-size="26" font-weight="700">端到端输出吞吐量</text>
+<text x="32" y="70" text-anchor="start" fill="#526176" font-size="15" font-weight="400">Qwen3-0.6B  ·  FP16  ·  tok/s  ·  中位数  ·  越高越好</text>
+<path d="M622 51h36" stroke="#135EC7" stroke-width="3"/>
+<circle cx="640" cy="51" r="5.5" fill="#135EC7"/>
+<text x="666" y="56" text-anchor="start" fill="#135EC7" font-size="16" font-weight="600">LumenTensor</text>
+<path d="M792 51h36" stroke="#B94C11" stroke-width="3" stroke-dasharray="7 5"/>
+<path d="M810 51m0 -7 7 7 -7 7 -7 -7Z" fill="#B94C11"/>
+<text x="836" y="56" text-anchor="start" fill="#B94C11" font-size="16" font-weight="600">官方 vLLM</text>
+<path d="M80 428.0H928" stroke="#DCE3EC" stroke-width="1"/>
+<text x="71" y="432.0" text-anchor="end" fill="#526176" font-size="14" font-weight="400">0</text>
+<path d="M80 367.2H928" stroke="#DCE3EC" stroke-width="1"/>
+<text x="71" y="371.2" text-anchor="end" fill="#526176" font-size="14" font-weight="400">400</text>
+<path d="M80 306.4H928" stroke="#DCE3EC" stroke-width="1"/>
+<text x="71" y="310.4" text-anchor="end" fill="#526176" font-size="14" font-weight="400">800</text>
+<path d="M80 245.6H928" stroke="#DCE3EC" stroke-width="1"/>
+<text x="71" y="249.6" text-anchor="end" fill="#526176" font-size="14" font-weight="400">1,200</text>
+<path d="M80 184.8H928" stroke="#DCE3EC" stroke-width="1"/>
+<text x="71" y="188.8" text-anchor="end" fill="#526176" font-size="14" font-weight="400">1,600</text>
+<path d="M80 124.0H928" stroke="#DCE3EC" stroke-width="1"/>
+<text x="71" y="128.0" text-anchor="end" fill="#526176" font-size="14" font-weight="400">2,000</text>
+<polyline points="186.0,396.96 398.0,392.71 610.0,189.4 822.0,277.31" fill="none" stroke="#B94C11" stroke-width="3.3" stroke-linejoin="round" stroke-dasharray="8 5"/>
+<path d="M186.0 396.96m0 -7 7 7 -7 7 -7 -7Z" fill="#B94C11"/>
+<path d="M398.0 392.71m0 -7 7 7 -7 7 -7 -7Z" fill="#B94C11"/>
+<path d="M610.0 189.4m0 -7 7 7 -7 7 -7 -7Z" fill="#B94C11"/>
+<path d="M822.0 277.31m0 -7 7 7 -7 7 -7 -7Z" fill="#B94C11"/>
+<polyline points="186.0,389.84 398.0,385.07 610.0,141.92 822.0,248.62" fill="none" stroke="#135EC7" stroke-width="3.3" stroke-linejoin="round"/>
+<circle cx="186.0" cy="389.84" r="5.5" fill="#135EC7"/>
+<circle cx="398.0" cy="385.07" r="5.5" fill="#135EC7"/>
+<circle cx="610.0" cy="141.92" r="5.5" fill="#135EC7"/>
+<circle cx="822.0" cy="248.62" r="5.5" fill="#135EC7"/>
+<text x="186.0" y="472" text-anchor="middle" fill="#223650" font-size="16" font-weight="600">prompt32</text>
+<text x="186.0" y="497" text-anchor="middle" fill="#526176" font-size="14" font-weight="400">1 条  ·  32 → 16</text>
+<text x="186.0" y="374.84" text-anchor="middle" fill="#135EC7" font-size="16" font-weight="650">251.1</text>
+<text x="186.0" y="422.96" text-anchor="middle" fill="#B94C11" font-size="16" font-weight="650">204.2</text>
+<text x="398.0" y="472" text-anchor="middle" fill="#223650" font-size="16" font-weight="600">decode1</text>
+<text x="398.0" y="497" text-anchor="middle" fill="#526176" font-size="14" font-weight="400">1 条  ·  128 → 128</text>
+<text x="370.0" y="370.07" text-anchor="middle" fill="#135EC7" font-size="16" font-weight="650">282.4</text>
+<text x="398.0" y="418.71" text-anchor="middle" fill="#B94C11" font-size="16" font-weight="650">232.1</text>
+<text x="610.0" y="472" text-anchor="middle" fill="#223650" font-size="16" font-weight="600">decode8</text>
+<text x="610.0" y="497" text-anchor="middle" fill="#526176" font-size="14" font-weight="400">8 条  ·  128 → 128</text>
+<text x="610.0" y="126.91999999999999" text-anchor="middle" fill="#135EC7" font-size="16" font-weight="650">1,882.1</text>
+<text x="617.0" y="241.4" text-anchor="middle" fill="#B94C11" font-size="16" font-weight="650">1,569.7</text>
+<text x="822.0" y="472" text-anchor="middle" fill="#223650" font-size="16" font-weight="600">mixed8</text>
+<text x="822.0" y="497" text-anchor="middle" fill="#526176" font-size="14" font-weight="400">8 条短请求 + 8 条长请求</text>
+<text x="850.0" y="233.62" text-anchor="middle" fill="#135EC7" font-size="16" font-weight="650">1,180.2</text>
+<text x="822.0" y="303.31" text-anchor="middle" fill="#B94C11" font-size="16" font-weight="650">991.4</text>
+</g></svg>

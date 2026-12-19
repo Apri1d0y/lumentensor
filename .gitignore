@@ -9,7 +9,7 @@ __pycache__/
 venv/
 
 # bench
-bench/
+bench/out/
 
 # IDE
 .idea/
